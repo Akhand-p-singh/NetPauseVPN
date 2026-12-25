@@ -19,16 +19,21 @@ import android.os.ParcelFileDescriptor
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.drawable.toBitmap
 import kotlinx.coroutines.Dispatchers
@@ -237,11 +242,20 @@ class TickReceiver : BroadcastReceiver() {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
         }
-        setContent { MaterialTheme { Surface(Modifier.fillMaxSize()) { Screen() } } }
+        setContent { AppTheme { Screen() } }
     }
+}
+
+/** Follows the phone's dark/light mode and wallpaper colours. */
+@Composable
+fun AppTheme(content: @Composable () -> Unit) {
+    val ctx = LocalContext.current
+    val scheme = if (isSystemInDarkTheme()) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx)
+    MaterialTheme(colorScheme = scheme, content = content)
 }
 
 private fun hm(min: Int) = String.format(Locale.US, "%02d:%02d", min / 60, min % 60)
@@ -249,15 +263,20 @@ private fun hm(min: Int) = String.format(Locale.US, "%02d:%02d", min / 60, min %
 @Composable
 fun Screen() {
     val ctx = LocalContext.current
+    val colors = MaterialTheme.colorScheme
     var tick by remember { mutableIntStateOf(0) }
-    var prepared by remember { mutableStateOf(false) }
-    var active by remember { mutableStateOf(false) }
+    var prepared by remember { mutableStateOf(true) }
     var err by remember { mutableStateOf("") }
     var apps by remember { mutableStateOf<List<AppRow>>(emptyList()) }
     var query by remember { mutableStateOf("") }
     var showSystem by remember { mutableStateOf(false) }
     var dialogApp by remember { mutableStateOf<AppRow?>(null) }
     var showSched by remember { mutableStateOf(false) }
+    var tab by remember {
+        mutableIntStateOf(
+            if (Store.strs(ctx, "blocked").isNotEmpty() || Store.strs(ctx, "sched").isNotEmpty()) 0 else 1
+        )
+    }
 
     fun changed() { tick++; Logic.sync(ctx) }
 
@@ -295,7 +314,6 @@ fun Screen() {
             prepared = Logic.prepared(ctx)
             if (prepared && !was) Logic.sync(ctx)
             was = prepared
-            active = BlockService.active
             err = Logic.lastError
             val s = Store.strs(ctx, "blocked").hashCode() + Store.strs(ctx, "timers").hashCode() +
                     (if (Logic.scheduleActive(ctx)) 1 else 0) +
@@ -313,80 +331,61 @@ fun Screen() {
     val schedStart = remember(tick) { Store.int(ctx, "schedStart", 22 * 60) }
     val schedEnd = remember(tick) { Store.int(ctx, "schedEnd", 7 * 60) }
     val schedNow = remember(tick) { Logic.scheduleActive(ctx) }
-    val shown = remember(apps, query, showSystem) {
-        apps.filter {
-            (showSystem || !it.system) &&
-                (query.isBlank() || it.label.contains(query, true) || it.pkg.contains(query, true))
-        }
-    }
+    val pausedNow = remember(tick) { Logic.effective(ctx).size }
     val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.US) }
 
-    Column(Modifier.fillMaxSize().padding(12.dp)) {
-        Text("NetPause VPN", style = MaterialTheme.typography.headlineSmall)
+    fun matches(a: AppRow) =
+        query.isBlank() || a.label.contains(query, true) || a.pkg.contains(query, true)
 
-        when {
-            !prepared -> Button(onClick = {
-                val i = try { VpnService.prepare(ctx) } catch (e: Throwable) { null }
-                if (i != null) vpnLauncher.launch(i) else changed()
-            }) { Text("Allow VPN (needed once)") }
-            active -> Text("Blocking is active", color = MaterialTheme.colorScheme.primary)
-            else -> Text("Ready. No app is paused right now.", color = MaterialTheme.colorScheme.primary)
+    val pausedList = apps.filter { (it.pkg in blocked || it.pkg in sched) && matches(it) }
+    val allList = apps.filter { (showSystem || !it.system) && matches(it) }
+
+    // One app row, drawn as a rounded card.
+    val rowUi: @Composable (AppRow) -> Unit = { row ->
+        val icon = remember(row.pkg) {
+            try {
+                ctx.packageManager.getApplicationIcon(row.pkg).toBitmap(96, 96).asImageBitmap()
+            } catch (e: Throwable) { null }
         }
-        if (err.isNotEmpty()) Text(err, color = MaterialTheme.colorScheme.error)
-
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text(if (master) "Blocking is ON" else "Everything resumed")
-                Text(
-                    if (master) "Turn off to give all apps internet back"
-                    else "Turn on to pause your chosen apps again",
-                    style = MaterialTheme.typography.bodySmall
-                )
-            }
-            Switch(checked = master, onCheckedChange = { Store.putBool(ctx, "master", it); changed() })
+        val until = timers[row.pkg]
+        val isPaused = master && (row.pkg in blocked || (row.pkg in sched && schedNow))
+        val note = when {
+            until != null && row.pkg in blocked -> "Paused until ${timeFmt.format(Date(until))}"
+            row.pkg in blocked -> "Paused"
+            row.pkg in sched && schedNow && master -> "Paused by schedule"
+            row.pkg in sched -> "In daily schedule"
+            else -> "Internet allowed"
         }
-
-        TextButton(onClick = { showSched = true }) {
-            Text(
-                if (schedOn) "Daily schedule: ${hm(schedStart)} to ${hm(schedEnd)}" +
-                    (if (schedNow) " (active now)" else "")
-                else "Daily schedule: off"
-            )
-        }
-
-        OutlinedTextField(
-            value = query, onValueChange = { query = it },
-            label = { Text("Search apps") }, singleLine = true,
-            modifier = Modifier.fillMaxWidth()
-        )
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Checkbox(checked = showSystem, onCheckedChange = { showSystem = it })
-            Text("Show system apps")
-        }
-
-        val rowUi: @Composable (AppRow) -> Unit = { row ->
-            val icon = remember(row.pkg) {
-                try {
-                    ctx.packageManager.getApplicationIcon(row.pkg).toBitmap(96, 96).asImageBitmap()
-                } catch (e: Throwable) { null }
-            }
-            val until = timers[row.pkg]
-            val note = when {
-                until != null && row.pkg in blocked -> "Paused until ${timeFmt.format(Date(until))}"
-                row.pkg in blocked -> "Paused"
-                row.pkg in sched && schedNow && master -> "Paused by schedule"
-                row.pkg in sched -> "In daily schedule"
-                else -> row.pkg
-            }
+        val shape = RoundedCornerShape(18.dp)
+        Card(
+            shape = shape,
+            colors = CardDefaults.cardColors(
+                containerColor = if (isPaused) colors.secondaryContainer else colors.surfaceContainer
+            ),
+            modifier = Modifier.fillMaxWidth().clip(shape).clickable { dialogApp = row }
+        ) {
             Row(
-                Modifier.fillMaxWidth().clickable { dialogApp = row }.padding(vertical = 6.dp),
+                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (icon != null) Image(icon, null, Modifier.size(40.dp))
-                else Spacer(Modifier.size(40.dp))
-                Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
-                    Text(row.label, maxLines = 1)
-                    Text(note, style = MaterialTheme.typography.bodySmall, maxLines = 1)
+                if (icon != null) {
+                    Image(icon, null, Modifier.size(44.dp).clip(RoundedCornerShape(12.dp)))
+                } else {
+                    Spacer(Modifier.size(44.dp))
+                }
+                Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+                    Text(
+                        row.label,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        note,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (isPaused) colors.primary else colors.onSurfaceVariant,
+                        maxLines = 1
+                    )
                 }
                 Switch(
                     checked = row.pkg in blocked,
@@ -398,50 +397,163 @@ fun Screen() {
                 )
             }
         }
-        val top = shown.filter { it.pkg in blocked || it.pkg in sched }
-        val rest = shown.filter { it.pkg !in blocked && it.pkg !in sched }
-        LazyColumn(Modifier.fillMaxSize()) {
-            if (top.isNotEmpty()) {
-                item(key = "#top") {
-                    Text(
-                        "Paused or scheduled (${top.size})",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.padding(top = 8.dp)
-                    )
+    }
+
+    Scaffold { inner ->
+        Column(
+            Modifier.fillMaxSize().padding(inner).padding(horizontal = 16.dp)
+        ) {
+            Spacer(Modifier.height(8.dp))
+
+            // Status banner.
+            val bannerColor = when {
+                !prepared -> colors.errorContainer
+                master && pausedNow > 0 -> colors.primaryContainer
+                else -> colors.surfaceContainerHigh
+            }
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = bannerColor),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().padding(20.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "NetPause",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                        Text(
+                            when {
+                                !prepared -> "VPN permission needed"
+                                !master -> "Everything resumed"
+                                pausedNow == 1 -> "1 app paused"
+                                pausedNow > 1 -> "$pausedNow apps paused"
+                                else -> "Nothing paused"
+                            },
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            when {
+                                !prepared -> "Allow it once to start blocking"
+                                !master -> "Your list is saved. Switch on to pause again."
+                                else -> "Switch off to give every app internet back"
+                            },
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    if (prepared) {
+                        Switch(
+                            checked = master,
+                            onCheckedChange = { Store.putBool(ctx, "master", it); changed() }
+                        )
+                    }
+                }
+                if (!prepared) {
+                    Button(
+                        onClick = {
+                            val i = try { VpnService.prepare(ctx) } catch (e: Throwable) { null }
+                            if (i != null) vpnLauncher.launch(i) else changed()
+                        },
+                        modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 16.dp)
+                    ) { Text("Allow VPN") }
                 }
             }
-            items(top, key = { it.pkg }) { rowUi(it) }
-            item(key = "#rest") {
-                Text(
-                    "Other apps (${rest.size})",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(top = 8.dp)
+
+            if (err.isNotEmpty()) {
+                Text(err, color = colors.error, modifier = Modifier.padding(top = 8.dp))
+            }
+
+            Spacer(Modifier.height(12.dp))
+
+            // Schedule and system-apps buttons.
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilledTonalButton(onClick = { showSched = true }, modifier = Modifier.weight(1f)) {
+                    Text(
+                        if (schedOn) "Schedule ${hm(schedStart)} to ${hm(schedEnd)}" else "Schedule: off",
+                        maxLines = 1
+                    )
+                }
+                OutlinedButton(onClick = { showSystem = !showSystem }) {
+                    Text(if (showSystem) "System: shown" else "System: hidden", maxLines = 1)
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                placeholder = { Text("Search apps") },
+                singleLine = true,
+                shape = RoundedCornerShape(28.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Spacer(Modifier.height(8.dp))
+
+            TabRow(selectedTabIndex = tab) {
+                Tab(
+                    selected = tab == 0,
+                    onClick = { tab = 0 },
+                    text = { Text("Paused (${pausedList.size})") }
+                )
+                Tab(
+                    selected = tab == 1,
+                    onClick = { tab = 1 },
+                    text = { Text("All apps (${allList.size})") }
                 )
             }
-            items(rest, key = { it.pkg }) { rowUi(it) }
+
+            val list = if (tab == 0) pausedList else allList
+            if (list.isEmpty()) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(
+                        when {
+                            apps.isEmpty() -> "Loading apps..."
+                            tab == 0 -> "No paused apps.\nOpen All apps and flip a switch."
+                            else -> "No apps match your search."
+                        },
+                        color = colors.onSurfaceVariant
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(list, key = { it.pkg }) { rowUi(it) }
+                }
+            }
         }
     }
 
     // Per-app options: timer and schedule membership.
     dialogApp?.let { a ->
+        fun pauseFor(min: Int) {
+            Store.putStrs(ctx, "blocked", blocked + a.pkg)
+            Store.putTimers(ctx, timers + (a.pkg to System.currentTimeMillis() + min * 60_000L))
+            changed()
+            dialogApp = null
+        }
         AlertDialog(
             onDismissRequest = { dialogApp = null },
             confirmButton = { TextButton(onClick = { dialogApp = null }) { Text("Close") } },
             title = { Text(a.label) },
             text = {
-                Column {
-                    Text("Pause internet for:")
-                    Row {
-                        listOf(15, 30, 60, 120).forEach { m ->
-                            TextButton(onClick = {
-                                Store.putStrs(ctx, "blocked", blocked + a.pkg)
-                                Store.putTimers(ctx, timers + (a.pkg to System.currentTimeMillis() + m * 60_000L))
-                                changed()
-                                dialogApp = null
-                            }) { Text(if (m < 60) "${m}m" else "${m / 60}h") }
-                        }
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Pause internet for")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(onClick = { pauseFor(15) }, modifier = Modifier.weight(1f)) { Text("15 min") }
+                        FilledTonalButton(onClick = { pauseFor(30) }, modifier = Modifier.weight(1f)) { Text("30 min") }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(onClick = { pauseFor(60) }, modifier = Modifier.weight(1f)) { Text("1 hour") }
+                        FilledTonalButton(onClick = { pauseFor(120) }, modifier = Modifier.weight(1f)) { Text("2 hours") }
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(
@@ -465,21 +577,27 @@ fun Screen() {
             confirmButton = { TextButton(onClick = { showSched = false }) { Text("Done") } },
             title = { Text("Daily schedule") },
             text = {
-                Column {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("Enabled", Modifier.weight(1f))
                         Switch(checked = schedOn, onCheckedChange = { Store.putBool(ctx, "schedOn", it); changed() })
                     }
-                    TextButton(onClick = {
-                        TimePickerDialog(ctx, { _, h, m ->
-                            Store.putInt(ctx, "schedStart", h * 60 + m); changed()
-                        }, schedStart / 60, schedStart % 60, true).show()
-                    }) { Text("Pause from: ${hm(schedStart)}") }
-                    TextButton(onClick = {
-                        TimePickerDialog(ctx, { _, h, m ->
-                            Store.putInt(ctx, "schedEnd", h * 60 + m); changed()
-                        }, schedEnd / 60, schedEnd % 60, true).show()
-                    }) { Text("Resume at: ${hm(schedEnd)}") }
+                    FilledTonalButton(
+                        onClick = {
+                            TimePickerDialog(ctx, { _, h, m ->
+                                Store.putInt(ctx, "schedStart", h * 60 + m); changed()
+                            }, schedStart / 60, schedStart % 60, true).show()
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("Pause from ${hm(schedStart)}") }
+                    FilledTonalButton(
+                        onClick = {
+                            TimePickerDialog(ctx, { _, h, m ->
+                                Store.putInt(ctx, "schedEnd", h * 60 + m); changed()
+                            }, schedEnd / 60, schedEnd % 60, true).show()
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("Resume at ${hm(schedEnd)}") }
                     Text(
                         "Tap any app in the list and tick \"Include in daily schedule\" to add it.",
                         style = MaterialTheme.typography.bodySmall
